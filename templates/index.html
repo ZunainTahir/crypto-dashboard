@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Crypto Dashboard</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/lightweight-charts@4.1.0/dist/lightweight-charts.standalone.production.js"></script>
+</head>
+
+<body class="bg-gray-950 text-gray-100 min-h-screen p-6">
+  <div class="max-w-6xl mx-auto">
+    <div class="flex items-center justify-between mb-6">
+      <div>
+        <h1 class="text-2xl font-bold">Live Crypto Dashboard</h1>
+        <p class="text-gray-400 text-sm">Real-time data via Binance WebSocket</p>
+      </div>
+      <div class="flex gap-3">
+        <select id="symbolSelect" class="bg-gray-800 border border-gray-700 rounded-lg px-3 py-2">
+          <option value="BTCUSDT">BTC/USDT</option>
+          <option value="ETHUSDT">ETH/USDT</option>
+          <option value="SOLUSDT">SOL/USDT</option>
+          <option value="BNBUSDT">BNB/USDT</option>
+        </select>
+        <select id="intervalSelect" class="bg-gray-800 border border-gray-700 rounded-lg px-3 py-2">
+          <option value="1m">1m</option>
+          <option value="5m">5m</option>
+          <option value="15m">15m</option>
+          <option value="1h">1h</option>
+          <option value="4h">4h</option>
+          <option value="1d">1d</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="grid grid-cols-5 gap-4 mb-6">
+      <div class="bg-gray-900 border border-gray-800 rounded-xl p-4">
+        <p class="text-gray-400 text-xs">Price</p>
+        <p id="priceDisplay" class="text-2xl font-bold mt-1">--</p>
+      </div>
+      <div class="bg-gray-900 border border-gray-800 rounded-xl p-4">
+        <p class="text-gray-400 text-xs">24h Change</p>
+        <p id="changeDisplay" class="text-2xl font-bold mt-1">--</p>
+      </div>
+      <div class="bg-gray-900 border border-gray-800 rounded-xl p-4">
+        <p class="text-gray-400 text-xs">RSI (14)</p>
+        <p id="rsiDisplay" class="text-2xl font-bold mt-1">--</p>
+      </div>
+      <div class="bg-gray-900 border border-gray-800 rounded-xl p-4">
+        <p class="text-gray-400 text-xs">MACD</p>
+        <p id="macdDisplay" class="text-2xl font-bold mt-1">--</p>
+      </div>
+      <div class="bg-gray-900 border border-gray-800 rounded-xl p-4">
+        <p class="text-gray-400 text-xs">Connection</p>
+        <p id="statusDisplay" class="text-2xl font-bold mt-1 text-yellow-400">Connecting...</p>
+      </div>
+    </div>
+
+    <div class="grid grid-cols-3 gap-4">
+      <div class="col-span-2 bg-gray-900 border border-gray-800 rounded-xl p-4">
+        <div id="chart" class="w-full h-[400px]"></div>
+        <div id="volumeChart" class="w-full h-[100px] mt-2"></div>
+      </div>
+
+      <div class="bg-gray-900 border border-gray-800 rounded-xl p-4">
+        <p class="text-gray-400 text-xs mb-2">Order Book</p>
+        <div class="flex justify-between text-xs text-gray-500 mb-1">
+          <span>Price</span><span>Qty</span>
+        </div>
+        <div id="asksBook" class="space-y-0.5 mb-2"></div>
+        <div class="border-t border-gray-700 my-2"></div>
+        <div id="bidsBook" class="space-y-0.5"></div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const chartContainer = document.getElementById('chart');
+    const chart = LightweightCharts.createChart(chartContainer, {
+      layout: { background: { color: '#0f1117' }, textColor: '#d1d5db' },
+      grid: { vertLines: { color: '#1f2937' }, horzLines: { color: '#1f2937' } },
+      width: chartContainer.clientWidth,
+      height: 400,
+      handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: true },
+      handleScale: { mouseWheel: true, pinch: true, axisPressedMouseMove: true },
+      rightPriceScale: {
+        scaleMargins: { top: 0.1, bottom: 0.1 },
+        borderVisible: true,
+      },
+    });
+
+    const candleSeries = chart.addCandlestickSeries({
+      upColor: '#22c55e', downColor: '#ef4444',
+      borderVisible: false, wickUpColor: '#22c55e', wickDownColor: '#ef4444'
+    });
+    const bbUpperSeries = chart.addLineSeries({ color: 'rgba(96,165,250,0.5)', lineWidth: 1 });
+    const bbLowerSeries = chart.addLineSeries({ color: 'rgba(96,165,250,0.5)', lineWidth: 1 });
+
+    const volumeContainer = document.getElementById('volumeChart');
+    const volumeChart = LightweightCharts.createChart(volumeContainer, {
+      layout: { background: { color: '#0f1117' }, textColor: '#d1d5db' },
+      grid: { vertLines: { color: '#1f2937' }, horzLines: { color: '#1f2937' } },
+      width: volumeContainer.clientWidth,
+      height: 100,
+      timeScale: { visible: false },
+    });
+    const volumeSeries = volumeChart.addHistogramSeries({
+      color: '#4b5563', priceFormat: { type: 'volume' }
+    });
+
+    // Sync main chart and volume chart time scales together
+    chart.timeScale().subscribeVisibleLogicalRangeChange(range => {
+      volumeChart.timeScale().setVisibleLogicalRange(range);
+    });
+
+    let ws = null;
+    let depthWs = null;
+    let reconnectTimeout = null;
+
+    function updateRsiColor(value) {
+      const el = document.getElementById('rsiDisplay');
+      el.textContent = value.toFixed(1);
+      if (value > 70) el.className = 'text-2xl font-bold mt-1 text-red-400';
+      else if (value < 30) el.className = 'text-2xl font-bold mt-1 text-green-400';
+      else el.className = 'text-2xl font-bold mt-1 text-gray-100';
+    }
+
+    async function loadHistory(symbol, interval) {
+      const res = await fetch(`/api/history?symbol=${symbol}&interval=${interval}`);
+      const data = await res.json();
+      candleSeries.setData(data.candles);
+      bbUpperSeries.setData(data.indicators.bb_upper.filter(d => d.value !== 0));
+      bbLowerSeries.setData(data.indicators.bb_lower.filter(d => d.value !== 0));
+
+      const volumeData = data.candles.map(c => ({
+        time: c.time, value: c.volume || 0,
+        color: c.close >= c.open ? 'rgba(34,197,94,0.5)' : 'rgba(239,68,68,0.5)'
+      }));
+      volumeSeries.setData(volumeData);
+
+      const lastRsi = data.indicators.rsi.filter(d => d.value !== 0).slice(-1)[0];
+      const lastMacd = data.indicators.macd.filter(d => d.value !== 0).slice(-1)[0];
+      if (lastRsi) updateRsiColor(lastRsi.value);
+      if (lastMacd) document.getElementById('macdDisplay').textContent = lastMacd.value.toFixed(2);
+    }
+
+    async function loadTicker(symbol) {
+      const res = await fetch(`/api/ticker?symbol=${symbol}`);
+      const data = await res.json();
+      const el = document.getElementById('changeDisplay');
+      const pct = data.price_change_percent;
+      el.textContent = (pct >= 0 ? '+' : '') + pct.toFixed(2) + '%';
+      el.className = 'text-2xl font-bold mt-1 ' + (pct >= 0 ? 'text-green-400' : 'text-red-400');
+    }
+
+    function connectWebSocket(symbol, interval) {
+      if (ws) ws.close();
+      if (reconnectTimeout) clearTimeout(reconnectTimeout);
+
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      ws = new WebSocket(`${protocol}//${window.location.host}/ws/${symbol}/${interval}`);
+
+      ws.onopen = () => {
+        document.getElementById('statusDisplay').textContent = 'Live';
+        document.getElementById('statusDisplay').className = 'text-2xl font-bold mt-1 text-green-400';
+      };
+      ws.onclose = () => {
+        document.getElementById('statusDisplay').textContent = 'Reconnecting...';
+        document.getElementById('statusDisplay').className = 'text-2xl font-bold mt-1 text-yellow-400';
+        reconnectTimeout = setTimeout(() => connectWebSocket(symbol, interval), 3000);
+      };
+      ws.onmessage = (event) => {
+        const candle = JSON.parse(event.data);
+        candleSeries.update(candle);
+        document.getElementById('priceDisplay').textContent = '$' + candle.close.toLocaleString();
+      };
+    }
+
+    function connectDepthWebSocket(symbol) {
+      if (depthWs) depthWs.close();
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      depthWs = new WebSocket(`${protocol}//${window.location.host}/ws/depth/${symbol}`);
+
+      depthWs.onmessage = (event) => {
+        const data = JSON.parse(event.data);
+        renderOrderBook(data.bids, data.asks);
+      };
+      depthWs.onclose = () => {
+        setTimeout(() => connectDepthWebSocket(symbol), 3000);
+      };
+    }
+
+    function renderOrderBook(bids, asks) {
+      const asksHtml = asks.slice(0, 8).reverse().map(([price, qty]) =>
+        `<div class="flex justify-between text-xs text-red-400">
+                    <span>${parseFloat(price).toFixed(2)}</span><span>${parseFloat(qty).toFixed(4)}</span>
+                </div>`
+      ).join('');
+      const bidsHtml = bids.slice(0, 8).map(([price, qty]) =>
+        `<div class="flex justify-between text-xs text-green-400">
+                    <span>${parseFloat(price).toFixed(2)}</span><span>${parseFloat(qty).toFixed(4)}</span>
+                </div>`
+      ).join('');
+      document.getElementById('asksBook').innerHTML = asksHtml;
+      document.getElementById('bidsBook').innerHTML = bidsHtml;
+    }
+
+    async function refreshDashboard() {
+      const symbol = document.getElementById('symbolSelect').value;
+      const interval = document.getElementById('intervalSelect').value;
+      await loadHistory(symbol, interval);
+      await loadTicker(symbol);
+      connectWebSocket(symbol, interval);
+      connectDepthWebSocket(symbol);
+    }
+
+    document.getElementById('symbolSelect').addEventListener('change', refreshDashboard);
+    document.getElementById('intervalSelect').addEventListener('change', refreshDashboard);
+
+    refreshDashboard();
+
+    window.addEventListener('resize', () => {
+      chart.resize(chartContainer.clientWidth, 400);
+      volumeChart.resize(volumeContainer.clientWidth, 100);
+    });
+  </script>
+</body>
+
+</html>
